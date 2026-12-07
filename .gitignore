@@ -1,0 +1,11 @@
+# 個人の設定・状態 (config.json には合言葉と自分の Worker の URL が入る)
+config.json
+state.json
+url.txt
+*.log
+*.log.*
+
+.venv/
+__pycache__/
+node_modules/
+.wrangler/

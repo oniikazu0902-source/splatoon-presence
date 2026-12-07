@@ -1,0 +1,316 @@
+"""Splatoon 3 プレイ状況 (LPC 用・Bot なし)。
+
+- splatoon3.ink からステージ情報を取得して、PC の Discord に Rich Presence を出す
+- 家の Wi-Fi / Tailscale 経由の Web ページ (スマホで開く) でモードを切り替える
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+
+from aiohttp import web
+from pypresence import AioPresence
+
+from presence import TIMERS, build, recruit_max, title_line
+from schedule import MODES, Rotation, Schedules
+
+ROOT = Path(__file__).resolve().parent
+IDLE_MODES = [k for k in MODES if k != "private"]  # 待機中に表示できるモード
+CFG_FILE = ROOT / "config.json"
+STATE_FILE = ROOT / "state.json"
+URL_FILE = ROOT / "url.txt"
+
+DEFAULT_CFG = {
+    "client_id": "1579047162287759474",  # Discord アプリ「Splatoon 3」
+    "port": 8765,
+    "key": "",  # 空なら初回起動時に自動生成 (URL に含める合言葉)
+    "user_agent": "splatoon-presence/1.0 (personal Discord presence)",
+    "image_base": "",  # ステージ2枚の合成画像を返す Cloudflare Worker の URL (cf-worker/)。空なら1枚目だけ
+}
+
+_handlers: list[logging.Handler] = [
+    RotatingFileHandler(ROOT / "presence.log", maxBytes=1_000_000, backupCount=2, encoding="utf-8")
+]
+if sys.stderr:
+    _handlers.append(logging.StreamHandler())
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s", handlers=_handlers)
+log = logging.getLogger("splapresence")
+
+
+def load_cfg() -> dict:
+    cfg = dict(DEFAULT_CFG)
+    if CFG_FILE.exists():
+        cfg |= json.loads(CFG_FILE.read_text(encoding="utf-8"))
+    if not cfg.get("key"):
+        cfg["key"] = secrets.token_urlsafe(6)
+    CFG_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    return cfg
+
+
+def lan_ip() -> str:
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.connect(("10.255.255.255", 1))  # 実際には送信しない
+        return s.getsockname()[0]
+    except OSError:
+        return "127.0.0.1"
+    finally:
+        s.close()
+
+
+class Presence:
+    def __init__(self, cfg: dict) -> None:
+        self.cfg = cfg
+        self.sched = Schedules(cfg["user_agent"])
+        self.mode: str | None = None
+        self.since: int | None = int(time.time())
+        self.rpc: AioPresence | None = None
+        self.rpc_ok = False
+        self.last: dict | None = None
+        self.next_fetch = 0.0
+        self.timer = "auto"
+        self.recruit: int | None = None  # 募集中なら今の人数
+        self.idle_mode = "salmon"  # 待機中に表示するモード
+        try:
+            s = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            if s.get("mode") in MODES:
+                self.mode = s["mode"]
+            self.since = s.get("since") or int(time.time())  # 待機中も「待機を始めた時刻」を持つ
+            if s.get("timer") in TIMERS:
+                self.timer = s["timer"]
+            if s.get("idle_mode") in IDLE_MODES:
+                self.idle_mode = s["idle_mode"]
+            if isinstance(s.get("recruit"), int) and s["recruit"] > 0:
+                self.recruit = s["recruit"]
+        except (FileNotFoundError, ValueError):
+            pass
+
+    def save(self) -> None:
+        STATE_FILE.write_text(json.dumps({"mode": self.mode, "since": self.since, "timer": self.timer, "recruit": self.recruit,
+                                          "idle_mode": self.idle_mode}),
+                              encoding="utf-8")
+
+    def set_mode(self, mode: str | None) -> None:
+        new = mode if mode in MODES else None
+        if new != self.mode:  # 同じモードを押し直しても経過時間はリセットしない (待機中に戻したときも数え直す)
+            self.since = int(time.time())
+        if new in IDLE_MODES:  # 待機中は直前に遊んでいたモードを出す (プラベはステージが無いので前のまま)
+            self.idle_mode = new
+        self.mode = new
+        self.save()
+
+    def set_timer(self, timer: str) -> None:
+        if timer in TIMERS:
+            self.timer = timer
+            self.save()
+
+    def set_idle_mode(self, mode: str) -> None:
+        if mode in IDLE_MODES:
+            self.idle_mode = mode
+            self.save()
+
+    def set_recruit(self, n: int | None) -> None:
+        """募集中にする (n = 今の人数)。0 や None で募集をやめる。"""
+        self.recruit = max(1, min(int(n), recruit_max(self.mode))) if n else None
+        self.save()
+
+    def set_since(self, minutes_ago: int) -> None:
+        """経過時間を「◯分前から遊んでいる」に合わせる (0 でリセット)。"""
+        if self.mode:
+            self.since = int(time.time()) - max(0, minutes_ago) * 60
+            self.save()
+
+    def rotation(self) -> Rotation | None:
+        if self.mode:
+            return self.sched.rotation(self.mode)
+        # 待機中は選んだモードのローテーション (フェス期間外などで無ければサーモンラン)
+        return self.sched.rotation(self.idle_mode) or self.sched.salmon()
+
+    async def loop(self) -> None:
+        while True:
+            try:
+                await self.tick()
+            except Exception:  # noqa: BLE001
+                log.exception("更新中にエラー")
+            await asyncio.sleep(15)
+
+    async def tick(self) -> None:
+        now = time.time()
+        if now >= self.next_fetch:
+            try:
+                await self.sched.fetch()
+                nc = self.sched.next_change()
+                self.next_fetch = min(nc.timestamp() + 60 if nc else now + 3600, now + 3600)
+                log.info("スケジュール取得OK")
+            except Exception as e:  # noqa: BLE001
+                log.warning("スケジュール取得失敗: %s (5分後に再試行)", e)
+                self.next_fetch = now + 300
+        await self.push()
+
+    async def push(self) -> None:
+        kw, _ = build(self.mode, self.rotation(), self.since, self.timer, self.cfg.get("image_base"),
+                      self.recruit, self.idle_mode)
+        if not self.rpc_ok:
+            try:
+                self.rpc = AioPresence(str(self.cfg["client_id"]))
+                await asyncio.wait_for(self.rpc.connect(), 10)
+                self.rpc_ok, self.last = True, None
+                log.info("Discordクライアントに接続しました")
+            except Exception:  # noqa: BLE001  Discord 未起動
+                return
+        if kw == self.last:
+            return
+        try:
+            await self.rpc.update(**kw)
+            self.last = kw
+        except Exception as e:  # noqa: BLE001
+            log.warning("Rich Presence 更新失敗: %s", e)
+            self.rpc_ok = False
+
+
+# ---------------- Web ページ ----------------
+
+PAGE_FILE = ROOT / "page.html"
+
+
+def tailscale_hosts() -> list[str]:
+    """Tailscale の IPv4 と MagicDNS 名 (取れなければ空)。"""
+    exe = shutil.which("tailscale") or r"C:\Program Files\Tailscale\tailscale.exe"
+    if not Path(exe).exists():
+        return []
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    hosts: list[str] = []
+    try:
+        out = subprocess.run([exe, "status", "--json"], capture_output=True, text=True,
+                             encoding="utf-8", timeout=10, creationflags=flags).stdout
+        me = json.loads(out).get("Self") or {}
+        hosts += [ip for ip in me.get("TailscaleIPs", []) if "." in ip]
+        name = (me.get("DNSName") or "").rstrip(".")
+        if name:
+            hosts.append(name.split(".")[0])  # MagicDNS の短い名前
+    except Exception:  # noqa: BLE001
+        pass
+    return hosts
+
+
+def state_json(p: Presence) -> dict:
+    rot = p.rotation()
+    if rot is None:
+        title = MODES.get(p.mode, "待機中") if p.mode else "待機中"
+        lines, stages, end = ["ステージ情報なし"], [], None
+    else:
+        title = ("待機中｜" if p.mode is None else "") + title_line(rot)
+        lines = []
+        if rot.weapons:
+            lines.append("ブキ: " + "・".join(rot.weapons))
+        if rot.boss:
+            lines.append("オカシラ: " + rot.boss)
+        stages = [{"name": s.name, "img": s.image} for s in rot.stages]
+        end = int(rot.end.timestamp()) if rot.end else None
+    return {
+        "mode": p.mode,
+        "title": title,
+        "lines": lines,
+        "stages": stages,
+        "end": end,
+        "since": p.since,
+        "timer": p.timer,
+        "recruit": p.recruit,
+        "recruit_max": recruit_max(p.mode),
+        "idle_mode": p.idle_mode,
+        "idle_modes": IDLE_MODES,
+        "rpc": p.rpc_ok,
+        "modes": [{"k": k, "label": v} for k, v in MODES.items()],
+        "timers": [{"k": k, "label": v} for k, v in TIMERS.items()],
+        "now": int(time.time()),
+    }
+
+
+def make_app(p: Presence) -> web.Application:
+    key = p.cfg["key"]
+
+    def check(req: web.Request) -> None:
+        if req.query.get("k") != key:
+            raise web.HTTPForbidden(text="URL が違います (url.txt の URL を開いてください)")
+
+    async def index(req: web.Request) -> web.Response:
+        check(req)
+        body = PAGE_FILE.read_text(encoding="utf-8").replace("__KEY__", json.dumps(key))
+        return web.Response(text=body, content_type="text/html", headers={"Cache-Control": "no-store"})
+
+    async def api_state(req: web.Request) -> web.Response:
+        check(req)
+        return web.json_response(state_json(p), headers={"Cache-Control": "no-store"})
+
+    async def api_post(req: web.Request) -> web.Response:
+        check(req)
+        try:
+            data = await req.json()
+        except ValueError:
+            data = {}
+        action = req.match_info["action"]
+        if action == "mode":
+            p.set_mode(str(data.get("mode") or "") or None)
+        elif action == "idle":
+            p.set_idle_mode(str(data.get("mode") or ""))
+        elif action == "recruit":
+            try:
+                p.set_recruit(int(data.get("n") or 0))
+            except (TypeError, ValueError):
+                pass
+        elif action == "timer":
+            p.set_timer(str(data.get("timer") or ""))
+        elif action == "since":
+            try:
+                if "delta" in data:  # 経過時間を ±分 ずらす
+                    cur = (time.time() - p.since) // 60 if p.since else 0
+                    p.set_since(int(cur) + int(data["delta"]))
+                else:
+                    p.set_since(int(data.get("min") or 0))
+            except (TypeError, ValueError):
+                pass
+        else:
+            raise web.HTTPNotFound()
+        await p.push()
+        return web.json_response(state_json(p), headers={"Cache-Control": "no-store"})
+
+    app = web.Application()
+    app.add_routes([
+        web.get("/", index),
+        web.get("/api/state", api_state),
+        web.post("/api/{action}", api_post),
+    ])
+    return app
+
+
+async def main() -> None:
+    cfg = load_cfg()
+    p = Presence(cfg)
+    runner = web.AppRunner(make_app(p))
+    await runner.setup()
+    try:
+        await web.TCPSite(runner, "0.0.0.0", int(cfg["port"])).start()
+    except OSError:
+        log.info("ポート %s が使用中 (すでに起動中?) なので終了します", cfg["port"])
+        return
+    port, k = cfg["port"], cfg["key"]
+    lines = [f"家のWi-Fi:   http://{lan_ip()}:{port}/?k={k}"]
+    for h in tailscale_hosts():
+        lines.append(f"Tailscale:   http://{h}:{port}/?k={k}")
+    URL_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    for line in lines:
+        log.info("スマホ用URL %s", line)
+    await p.loop()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

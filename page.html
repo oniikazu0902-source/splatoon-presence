@@ -1,0 +1,250 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="スプラ状況">
+<meta name="theme-color" content="#14121c">
+<title>スプラ3 プレイ状況</title>
+<style>
+:root{
+  --bg:#14121c; --card:#211e2c; --card2:#2b2739; --line:#3a3550;
+  --text:#f1eff7; --sub:#a9a4bb; --dim:#77718c;
+  --accent:#c6f432; --danger:#ff5a1f;
+}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;background:var(--bg);color:var(--text);
+  font-family:system-ui,-apple-system,"Hiragino Sans","Noto Sans JP",sans-serif}
+body{padding:env(safe-area-inset-top) 0 calc(96px + env(safe-area-inset-bottom))}
+main{max-width:520px;margin:0 auto;padding:12px 16px}
+button{font:inherit;color:inherit;border:0;cursor:pointer;touch-action:manipulation;user-select:none}
+button:active{transform:scale(.97)}
+
+/* 今の状態 */
+.now{background:var(--card);border-radius:18px;padding:14px;position:relative;overflow:hidden}
+.now .row{display:flex;align-items:center;gap:8px;font-size:12px;color:var(--sub)}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--dim);flex:none}
+.dot.ok{background:#3ddc84}
+.now h1{font-size:19px;line-height:1.35;margin:6px 0 4px}
+.now p{margin:2px 0;color:var(--sub);font-size:14px;line-height:1.45}
+.stages{display:grid;gap:8px;margin-top:10px}
+.stages.n2{grid-template-columns:1fr 1fr}
+.stage{position:relative;border-radius:12px;overflow:hidden;background:var(--card2);aspect-ratio:16/9}
+.stages.n2 .stage{aspect-ratio:4/3}
+.stage img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block}
+.stage span{position:absolute;left:0;right:0;bottom:0;padding:18px 8px 6px;font-size:13px;font-weight:700;line-height:1.3;
+  color:#fff;background:linear-gradient(transparent,#000c);text-shadow:0 1px 2px #000}
+.clock{margin-top:10px;font-size:13px;color:var(--sub)}
+.clock b{color:var(--text);font-variant-numeric:tabular-nums;font-size:15px}
+
+h2{font-size:13px;font-weight:600;color:var(--sub);margin:22px 4px 10px;letter-spacing:.04em}
+
+/* モード */
+.modes{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.mode{min-height:68px;border-radius:16px;background:var(--card);padding:10px 12px;text-align:left;
+  display:flex;flex-direction:column;justify-content:center;gap:2px;border:2px solid transparent;
+  position:relative}
+.mode .t{font-size:16px;font-weight:700;line-height:1.25}
+.mode .s{font-size:12px;color:var(--sub)}
+.mode::before{content:"";position:absolute;left:0;top:14px;bottom:14px;width:4px;border-radius:0 4px 4px 0;background:var(--c)}
+.mode.on{background:var(--c);color:#111;border-color:var(--c)}
+.mode.on .s{color:#222}
+.mode.on::after{content:"✓";position:absolute;right:12px;top:50%;transform:translateY(-50%);font-weight:800;font-size:18px}
+.mode.wide{grid-column:1/-1}
+
+/* プレイ時間 */
+.seg{display:grid;grid-template-columns:repeat(4,1fr);background:var(--card);border-radius:14px;padding:4px;gap:4px}
+.seg button{padding:12px 2px;border-radius:10px;font-size:13px;font-weight:600;color:var(--sub);background:transparent}
+.seg button.on{background:var(--accent);color:#111}
+.hint{font-size:12px;color:var(--dim);margin:8px 4px 0;line-height:1.5}
+.adj{background:var(--card);border-radius:16px;padding:12px;margin-top:10px}
+.adj .cur{display:flex;justify-content:space-between;align-items:baseline;margin-bottom:10px;font-size:13px;color:var(--sub)}
+.adj .cur b{font-size:22px;color:var(--text);font-variant-numeric:tabular-nums}
+.steps{display:grid;grid-template-columns:repeat(4,1fr);gap:8px}
+.steps button{padding:14px 0;border-radius:12px;background:var(--card2);font-size:15px;font-weight:700}
+.reset{width:100%;margin-top:8px;padding:13px;border-radius:12px;background:var(--card2);font-size:14px;color:var(--sub)}
+.adj.off{opacity:.45;pointer-events:none}
+.rec{background:var(--card);border-radius:16px;padding:12px;display:flex;align-items:center;gap:10px}
+.rec .tg{flex:1;padding:14px;border-radius:12px;background:var(--card2);font-size:15px;font-weight:700;text-align:left}
+.rec .tg.on{background:#ffd23f;color:#111}
+.rec .num{display:flex;align-items:center;gap:6px}
+.rec .num button{width:46px;height:46px;border-radius:12px;background:var(--card2);font-size:20px;font-weight:800}
+.rec .num b{min-width:52px;text-align:center;font-size:18px;font-variant-numeric:tabular-nums}
+.rec.off .num{opacity:.35;pointer-events:none}
+
+/* 下に固定 */
+.bar{position:fixed;left:0;right:0;bottom:0;padding:10px 16px calc(10px + env(safe-area-inset-bottom));
+  background:linear-gradient(to top,var(--bg) 70%,transparent)}
+.bar .in{max-width:520px;margin:0 auto}
+.stop{width:100%;padding:17px;border-radius:16px;background:var(--danger);color:#111;font-size:16px;font-weight:800}
+.stop[disabled]{background:var(--card2);color:var(--dim)}
+
+.toast{position:fixed;left:50%;bottom:calc(92px + env(safe-area-inset-bottom));transform:translateX(-50%) translateY(20px);
+  background:#000c;color:#fff;padding:9px 16px;border-radius:999px;font-size:13px;opacity:0;transition:.2s;pointer-events:none}
+.toast.show{opacity:1;transform:translateX(-50%)}
+.busy{opacity:.6}
+</style>
+</head>
+<body>
+<main>
+  <section class="now" id="now">
+    <div class="row"><span class="dot" id="dot"></span><span id="conn">読み込み中…</span></div>
+    <h1 id="title">—</h1>
+    <div id="lines"></div>
+    <div class="stages" id="stages"></div>
+    <div class="clock" id="clock"></div>
+  </section>
+
+  <h2>モード</h2>
+  <div class="modes" id="modes"></div>
+
+  <h2>募集</h2>
+  <div class="rec off" id="rec">
+    <button class="tg" id="recTg">募集する</button>
+    <div class="num"><button id="recM">−</button><b id="recN">1/4</b><button id="recP">＋</button></div>
+  </div>
+  <p class="hint">募集中にすると、Discordの太字の行が「募集中｜ルール名」になり、人数が出ます。数字は今いる人数で、満員になると「募集中」の文字だけ消えます。もう一度押すと募集をやめます。</p>
+
+  <h2>Discordに出すプレイ時間</h2>
+  <div class="seg" id="timers"></div>
+  <p class="hint" id="timerHint"></p>
+
+  <div class="adj off" id="adj">
+    <div class="cur"><span>経過時間</span><b id="elapsed">--:--</b></div>
+    <div class="steps">
+      <button data-d="-10">−10分</button><button data-d="-5">−5分</button>
+      <button data-d="5">+5分</button><button data-d="10">+10分</button>
+    </div>
+    <button class="reset" id="reset">リセット</button>
+  </div>
+  <p class="hint" id="adjHint">経過時間の調整は、モードを選んでいる間だけできます。</p>
+</main>
+
+<div class="bar"><div class="in"><button class="stop" id="stop">待機中にする</button></div></div>
+<div class="toast" id="toast"></div>
+
+<script>
+const KEY = __KEY__;
+const COLORS = {regular:"#19d719", challenge:"#f54910", open:"#f54910", x:"#0fdb9b",
+  event:"#ff3e8f", fest_open:"#e6e01e", fest_challenge:"#e6e01e", salmon:"#ff7a2f", private:"#a66bff"};
+const SHORT = {
+  regular:["ナワバリ","ナワバリバトル"], challenge:["バンカラ","チャレンジ"], open:["バンカラ","オープン"],
+  x:["Xマッチ",""], event:["イベント","イベントマッチ"], fest_open:["フェス","オープン"],
+  fest_challenge:["フェス","チャレンジ"], salmon:["サーモンラン",""], private:["プライベート","プラベ"]};
+const TSHORT = {auto:"自動", elapsed:"経過", remaining:"残り", auto_remaining:"自動残"};
+const THINT = {
+  auto:"遊んでいる間は経過時間、待機中は待機を始めてからの時間を出します。",
+  elapsed:"モードを選んでからの経過時間を出します。待機中は出しません。",
+  remaining:"今のステージが切り替わるまでの残り時間を出します。",
+  auto_remaining:"遊んでいる間は経過時間、待機中はステージが切り替わるまでの残り時間を出します。"};
+
+let S = null, offset = 0, busy = false;
+const $ = id => document.getElementById(id);
+
+function api(path, body) {
+  const opt = body ? {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)} : {};
+  return fetch(path + "?k=" + encodeURIComponent(KEY), opt).then(r => { if (!r.ok) throw r; return r.json(); });
+}
+function toast(msg) {
+  const t = $("toast"); t.textContent = msg; t.classList.add("show");
+  clearTimeout(toast.h); toast.h = setTimeout(() => t.classList.remove("show"), 1600);
+}
+function buzz() { if (navigator.vibrate) navigator.vibrate(12); }
+function fmt(sec) {
+  sec = Math.max(0, Math.floor(sec));
+  const h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60), s = sec % 60;
+  return (h ? h + ":" + String(m).padStart(2, "0") : m) + ":" + String(s).padStart(2, "0");
+}
+function now() { return Date.now() / 1000 + offset; }
+
+function render() {
+  if (!S) return;
+  $("dot").className = "dot" + (S.rpc ? " ok" : "");
+  $("conn").textContent = S.rpc ? "Discordに表示中" : "Discord未接続（PCのDiscordを起動してください）";
+  $("title").textContent = S.title;
+  $("lines").innerHTML = "";
+  S.lines.forEach(l => { const p = document.createElement("p"); p.textContent = l; $("lines").appendChild(p); });
+  const st = $("stages"); st.innerHTML = ""; st.className = "stages n" + Math.min(S.stages.length, 2);
+  S.stages.forEach(s => {
+    const d = document.createElement("div"); d.className = "stage";
+    if (s.img) { const i = new Image(); i.src = s.img; i.alt = s.name; d.appendChild(i); }
+    const n = document.createElement("span"); n.textContent = s.name; d.appendChild(n);
+    st.appendChild(d);
+  });
+
+  const modes = $("modes"); modes.innerHTML = "";
+  S.modes.forEach((m, i) => {
+    const b = document.createElement("button");
+    const [t, s] = SHORT[m.k] || [m.label, ""];
+    b.className = "mode" + (m.k === S.mode ? " on" : "") + (i === S.modes.length - 1 && S.modes.length % 2 ? " wide" : "");
+    b.style.setProperty("--c", COLORS[m.k] || "#888");
+    b.innerHTML = `<span class="t"></span><span class="s"></span>`;
+    b.querySelector(".t").textContent = t; b.querySelector(".s").textContent = s;
+    b.onclick = () => send("/api/mode", {mode: m.k}, (SHORT[m.k] || [m.label])[0] + (s ? " " + s : "") + " にしました");
+    modes.appendChild(b);
+  });
+
+  const seg = $("timers"); seg.innerHTML = "";
+  S.timers.forEach(t => {
+    const b = document.createElement("button");
+    b.textContent = TSHORT[t.k] || t.label;
+    b.className = t.k === S.timer ? "on" : "";
+    b.onclick = () => send("/api/timer", {timer: t.k}, "プレイ時間: " + (TSHORT[t.k] || t.label));
+    seg.appendChild(b);
+  });
+  $("timerHint").textContent = THINT[S.timer] || "";
+
+  const rn = S.recruit || 1;
+  $("rec").classList.toggle("off", !S.recruit);
+  $("recTg").classList.toggle("on", !!S.recruit);
+  const full = S.recruit && S.recruit >= S.recruit_max;
+  $("recTg").textContent = !S.recruit ? "募集する" : full ? "満員" : "募集中";
+  $("recN").textContent = rn + "/" + S.recruit_max;
+  $("recTg").onclick = () => send("/api/recruit", {n: S.recruit ? 0 : 1}, S.recruit ? "募集をやめました" : "募集中にしました");
+  $("recM").onclick = () => send("/api/recruit", {n: Math.max(1, rn - 1)}, "");
+  $("recP").onclick = () => send("/api/recruit", {n: Math.min(S.recruit_max, rn + 1)}, rn + 1 >= S.recruit_max ? "満員：「募集中」を消しました" : "");
+
+  $("adj").classList.toggle("off", !S.mode);
+  $("adjHint").style.display = S.mode ? "none" : "";
+  $("stop").disabled = !S.mode;
+  $("stop").textContent = S.mode ? "待機中にする" : "待機中";
+  tick();
+}
+
+function tick() {
+  if (!S) return;
+  const t = now();
+  $("elapsed").textContent = S.mode && S.since ? fmt(t - S.since) : "--:--";
+  let c = "";
+  if (S.mode && S.since) c = `経過 <b>${fmt(t - S.since)}</b>`;
+  if (S.end) c += (c ? "　" : "") + `切り替えまで <b>${fmt(S.end - t)}</b>`;
+  $("clock").innerHTML = c;
+}
+
+function send(path, body, msg) {
+  if (busy) return;
+  busy = true; buzz(); document.body.classList.add("busy");
+  api(path, body)
+    .then(s => { S = s; offset = s.now - Date.now() / 1000; render(); if (msg) toast(msg); })
+    .catch(() => toast("送信できませんでした"))
+    .finally(() => { busy = false; document.body.classList.remove("busy"); });
+}
+function refresh() {
+  api("/api/state").then(s => { S = s; offset = s.now - Date.now() / 1000; render(); })
+    .catch(() => { $("conn").textContent = "PCに接続できません"; $("dot").className = "dot"; });
+}
+
+document.querySelectorAll(".steps button").forEach(b =>
+  b.onclick = () => send("/api/since", {delta: +b.dataset.d}, "経過時間を " + (b.dataset.d > 0 ? "+" : "") + b.dataset.d + "分"));
+$("reset").onclick = () => send("/api/since", {min: 0}, "0:00 から数え直します");
+$("stop").onclick = () => send("/api/mode", {mode: ""}, "待機中にしました");
+document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
+setInterval(tick, 1000);
+setInterval(refresh, 20000);
+refresh();
+</script>
+</body>
+</html>
