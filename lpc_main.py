@@ -84,6 +84,7 @@ class Presence:
         self.since: int | None = int(time.time())
         self.rpc: AioPresence | None = None
         self.rpc_ok = False
+        self.need_admin = False  # Discord が管理者で動いていて接続できない
         self.last: dict | None = None
         self.next_fetch = 0.0
         self.timer = "auto"
@@ -174,6 +175,10 @@ class Presence:
                 await asyncio.wait_for(self.rpc.connect(), 10)
                 self.rpc_ok, self.last = True, None
                 log.info("Discordクライアントに接続しました")
+            except PermissionError:
+                # Discord が管理者として動いている → こちらも管理者でないと接続できない
+                self.need_admin = True
+                return
             except Exception:  # noqa: BLE001  Discord 未起動
                 return
         if kw == self.last:
@@ -335,13 +340,19 @@ def qr_url(cfg: dict) -> str:
     return f"http://127.0.0.1:{cfg['port']}/qr?k={cfg['key']}"
 
 
-async def serve(cfg: dict, started: threading.Event, ok: list[bool]) -> None:
+async def serve(cfg: dict, started: threading.Event, ok: list, wait_port: bool = False) -> None:
     p = Presence(cfg)
     runner = web.AppRunner(make_app(p))
     await runner.setup()
-    try:
-        await web.TCPSite(runner, "0.0.0.0", int(cfg["port"])).start()
-    except OSError:
+    # 管理者として起動し直したときは、前のプロセスがポートを手放すまで少し待つ
+    for i in range(20 if wait_port else 1):
+        try:
+            await web.TCPSite(runner, "0.0.0.0", int(cfg["port"])).start()
+            break
+        except OSError:
+            if i + 1 < (20 if wait_port else 1):
+                await asyncio.sleep(1)
+    else:
         log.info("ポート %s が使用中 (すでに起動中?) なので終了します", cfg["port"])
         ok.append(False)
         started.set()
@@ -353,7 +364,7 @@ async def serve(cfg: dict, started: threading.Event, ok: list[bool]) -> None:
     URL_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
     for line in lines:
         log.info("スマホ用URL %s", line)
-    ok.append(True)
+    ok.append(p)
     started.set()
     await p.loop()
 
@@ -363,13 +374,36 @@ def main() -> None:
 
     import tray
 
+    relaunched = "--relaunched" in sys.argv
     cfg = load_cfg()
     started, ok = threading.Event(), []
-    threading.Thread(target=lambda: asyncio.run(serve(cfg, started, ok)), daemon=True).start()
+    threading.Thread(target=lambda: asyncio.run(serve(cfg, started, ok, relaunched)), daemon=True).start()
     started.wait(60)
     if not ok or not ok[0]:
-        webbrowser.open(qr_url(cfg))  # すでに起動中なら QR コードのページだけ開く
+        if not relaunched:
+            webbrowser.open(qr_url(cfg))  # すでに起動中なら QR コードのページだけ開く
         return
+    p: Presence = ok[0]
+
+    if tray.is_admin():
+        log.info("管理者として動いています")
+        if tray.autostart_enabled():
+            try:
+                tray.set_autostart(True)  # 次から確認なしで管理者として自動起動する
+            except OSError:
+                log.exception("自動起動の登録に失敗")
+    else:
+        def watch_admin() -> None:
+            """Discord が管理者で動いていたら、管理者として起動し直す (UAC の確認が出る)。"""
+            while not p.need_admin:
+                time.sleep(2)
+            log.info("Discord が管理者として動いているので、管理者として起動し直します")
+            if tray.relaunch_as_admin():
+                os._exit(0)
+            log.warning("管理者としての起動が断られました。Discord を普通に起動し直すと接続できます")
+
+        threading.Thread(target=watch_admin, daemon=True).start()
+
     if cfg["_first"]:  # 初回: 自動起動を ON にして、スマホ用の QR コードを見せる
         try:
             tray.set_autostart(True)
