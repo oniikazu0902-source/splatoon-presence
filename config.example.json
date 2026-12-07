@@ -3,5 +3,5 @@
   "port": 8765,
   "key": "",
   "user_agent": "splatoon-presence/1.0 (personal Discord presence)",
-  "image_base": ""
+  "image_base": "https://splatoon-presence-img.checkes.workers.dev"
 }

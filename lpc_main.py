@@ -13,7 +13,9 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
+import webbrowser
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
@@ -23,7 +25,10 @@ from pypresence import AioPresence
 from presence import TIMERS, build, recruit_max, title_line
 from schedule import MODES, Rotation, Schedules
 
-ROOT = Path(__file__).resolve().parent
+# exe にしたときは、設定などは exe の隣に置き、page.html は exe の中から読む
+FROZEN = getattr(sys, "frozen", False)
+ROOT = Path(sys.executable).resolve().parent if FROZEN else Path(__file__).resolve().parent
+RES = Path(getattr(sys, "_MEIPASS", ROOT))
 IDLE_MODES = [k for k in MODES if k != "private"]  # 待機中に表示できるモード
 CFG_FILE = ROOT / "config.json"
 STATE_FILE = ROOT / "state.json"
@@ -34,7 +39,8 @@ DEFAULT_CFG = {
     "port": 8765,
     "key": "",  # 空なら初回起動時に自動生成 (URL に含める合言葉)
     "user_agent": "splatoon-presence/1.0 (personal Discord presence)",
-    "image_base": "",  # ステージ2枚の合成画像を返す Cloudflare Worker の URL (cf-worker/)。空なら1枚目だけ
+    # ステージ2枚の合成画像を返す Cloudflare Worker の URL (cf-worker/)。空なら1枚目だけ
+    "image_base": "https://splatoon-presence-img.checkes.workers.dev",
 }
 
 _handlers: list[logging.Handler] = [
@@ -47,12 +53,15 @@ log = logging.getLogger("splapresence")
 
 
 def load_cfg() -> dict:
+    """設定を読む。初回 (config.json が無い) なら cfg["_first"] = True。"""
     cfg = dict(DEFAULT_CFG)
+    first = not CFG_FILE.exists()
     if CFG_FILE.exists():
         cfg |= json.loads(CFG_FILE.read_text(encoding="utf-8"))
     if not cfg.get("key"):
         cfg["key"] = secrets.token_urlsafe(6)
     CFG_FILE.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    cfg["_first"] = first
     return cfg
 
 
@@ -179,7 +188,7 @@ class Presence:
 
 # ---------------- Web ページ ----------------
 
-PAGE_FILE = ROOT / "page.html"
+PAGE_FILE = RES / "page.html"
 
 
 def tailscale_hosts() -> list[str]:
@@ -235,6 +244,31 @@ def state_json(p: Presence) -> dict:
     }
 
 
+def qr_page() -> str:
+    """url.txt の URL を QR コードにしたページ (スマホのカメラで読む)。"""
+    import html
+
+    import qrcode
+    import qrcode.image.svg
+
+    parts = []
+    lines = URL_FILE.read_text(encoding="utf-8").splitlines() if URL_FILE.exists() else []
+    for line in lines:
+        label, _, url = line.partition(":")
+        url = url.strip()
+        if not url:
+            continue
+        svg = qrcode.make(url, image_factory=qrcode.image.svg.SvgPathImage, box_size=12).to_string(encoding="unicode")
+        parts.append(f"<figure>{svg}<figcaption><b>{html.escape(label.strip())}</b><br>"
+                     f"<code>{html.escape(url)}</code></figcaption></figure>")
+    return ("<!doctype html><meta charset=utf-8><title>スマホ用 QR コード</title>"
+            "<style>body{font-family:sans-serif;text-align:center;background:#111;color:#eee}"
+            "figure{display:inline-block;margin:16px;padding:16px;background:#fff;color:#111;border-radius:12px}"
+            "svg{width:240px;height:240px}code{font-size:12px}</style>"
+            "<h2>スマホのカメラで読み取ってください</h2>"
+            "<p>家の Wi-Fi は PC と同じ Wi-Fi のとき、Tailscale は外出先からでも使えます</p>" + "".join(parts))
+
+
 def make_app(p: Presence) -> web.Application:
     key = p.cfg["key"]
 
@@ -246,6 +280,10 @@ def make_app(p: Presence) -> web.Application:
         check(req)
         body = PAGE_FILE.read_text(encoding="utf-8").replace("__KEY__", json.dumps(key))
         return web.Response(text=body, content_type="text/html", headers={"Cache-Control": "no-store"})
+
+    async def qr(req: web.Request) -> web.Response:
+        check(req)
+        return web.Response(text=qr_page(), content_type="text/html", headers={"Cache-Control": "no-store"})
 
     async def api_state(req: web.Request) -> web.Response:
         check(req)
@@ -286,14 +324,18 @@ def make_app(p: Presence) -> web.Application:
     app = web.Application()
     app.add_routes([
         web.get("/", index),
+        web.get("/qr", qr),
         web.get("/api/state", api_state),
         web.post("/api/{action}", api_post),
     ])
     return app
 
 
-async def main() -> None:
-    cfg = load_cfg()
+def qr_url(cfg: dict) -> str:
+    return f"http://127.0.0.1:{cfg['port']}/qr?k={cfg['key']}"
+
+
+async def serve(cfg: dict, started: threading.Event, ok: list[bool]) -> None:
     p = Presence(cfg)
     runner = web.AppRunner(make_app(p))
     await runner.setup()
@@ -301,6 +343,8 @@ async def main() -> None:
         await web.TCPSite(runner, "0.0.0.0", int(cfg["port"])).start()
     except OSError:
         log.info("ポート %s が使用中 (すでに起動中?) なので終了します", cfg["port"])
+        ok.append(False)
+        started.set()
         return
     port, k = cfg["port"], cfg["key"]
     lines = [f"家のWi-Fi:   http://{lan_ip()}:{port}/?k={k}"]
@@ -309,8 +353,31 @@ async def main() -> None:
     URL_FILE.write_text("\n".join(lines) + "\n", encoding="utf-8")
     for line in lines:
         log.info("スマホ用URL %s", line)
+    ok.append(True)
+    started.set()
     await p.loop()
 
 
+def main() -> None:
+    import os
+
+    import tray
+
+    cfg = load_cfg()
+    started, ok = threading.Event(), []
+    threading.Thread(target=lambda: asyncio.run(serve(cfg, started, ok)), daemon=True).start()
+    started.wait(60)
+    if not ok or not ok[0]:
+        webbrowser.open(qr_url(cfg))  # すでに起動中なら QR コードのページだけ開く
+        return
+    if cfg["_first"]:  # 初回: 自動起動を ON にして、スマホ用の QR コードを見せる
+        try:
+            tray.set_autostart(True)
+        except OSError:
+            log.exception("自動起動の登録に失敗")
+        webbrowser.open(qr_url(cfg))
+    tray.run(qr_url(cfg), lambda: os._exit(0))
+
+
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()

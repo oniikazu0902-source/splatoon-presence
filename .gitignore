@@ -9,3 +9,7 @@ url.txt
 __pycache__/
 node_modules/
 .wrangler/
+build/
+dist/
+*.spec
+icon.ico

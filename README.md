@@ -13,11 +13,27 @@
 
 ## 使い方
 
-1. Python 3.10 以上を入れます (`winget install Python.Python.3.12`)。
-2. `setup.bat` を開きます。仮想環境を作り、ライブラリを入れ、Windows 起動時の自動起動を登録して、アプリを起動します。
-3. 表示された URL をスマホで開きます。PC と同じ Wi-Fi か、[Tailscale](https://tailscale.com/) でつないでください。
+1. [Releases](../../releases/latest) から `splatoon-presence.exe` をダウンロードします。好きなフォルダに置いてください (設定ファイルなどは exe と同じフォルダにできます)。
+2. ダブルクリックで起動します。Windows のファイアウォールの確認が出たら「プライベート ネットワーク」で許可してください。
+3. 初回はブラウザに QR コードが出るので、スマホのカメラで読み取ります。PC と同じ Wi-Fi か、[Tailscale](https://tailscale.com/) でつないでください。
 
-止めるときは `stop.bat` を開きます。
+起動中は画面右下のタスクトレイにオレンジのアイコンが出ます。右クリックで次のことができます。
+
+- スマホ用の QR コードを表示 (アイコンのダブルクリックでも開きます)
+- Windows の起動時に起動 (初回起動時に ON になります)
+- 終了
+
+Discord の PC アプリが起動している必要があります。
+
+### Python で動かす場合
+
+1. Python 3.10 以上を入れます (`winget install Python.Python.3.12`)。
+2. `setup.bat` を開きます。仮想環境を作り、ライブラリを入れ、自動起動を登録して、アプリを起動します。
+3. 止めるときは `stop.bat` を開きます。
+
+exe は `build.bat` で `dist\splatoon-presence.exe` に作れます。
+
+## 設定
 
 初回起動時に `config.json` ができます。URL の合言葉 (`key`) は自動で作られます。項目は `config.example.json` と同じです。
 
@@ -26,11 +42,11 @@
 | `client_id` | Discord アプリの ID。そのままで「Splatoon 3 をプレイ中」と出ます。自分のアプリを使う場合は差し替えてください |
 | `port` | スマホ用ページのポート |
 | `key` | スマホ用ページの URL に付ける合言葉 (空なら自動生成) |
-| `image_base` | ステージ2枚を上下に並べた画像を作る Worker の URL (下記)。空なら1枚目だけ出します |
+| `image_base` | ステージ2枚を上下に並べた画像を作る Worker の URL。最初から作者の Worker が入っています。空なら1枚目だけ出します |
 
-## ステージ2枚の合成画像 (任意)
+## ステージ2枚の合成画像
 
-Discord は公開 URL の画像しか表示できないので、2枚のステージ画像を1枚にする処理を Cloudflare Workers に置いています。
+Discord は公開 URL の画像しか表示できないので、2枚のステージ画像を1枚にする処理を Cloudflare Workers に置いています。最初は作者の Worker を使うので、何もしなくても2枚出ます。自分の Worker を使いたい場合は次のようにします。
 
 ```
 cd cf-worker
