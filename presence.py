@@ -93,7 +93,7 @@ def build(mode: str | None, rot: Rotation | None, since: int | None, timer: str 
         kind = "salmon"  # 待機中に選んだモードがフェス期間外などで取れず、サーモンランで代用したとき
     kw, bot = _build(mode, rot, since, kind)
     _apply_timer(kw, timer, mode is not None, since, rot)
-    combo = _combo_image(combo_base, rot) if kind != "salmon" else None
+    combo = _combo_image(combo_base, rot) if kind != "salmon" else _square_image(combo_base, rot)
     if combo:
         kw["large_image"] = combo
     if recruit:
@@ -138,6 +138,15 @@ def _combo_image(base: str | None, rot: Rotation | None) -> str | None:
     if not all(ids):
         return None
     return f"{base.rstrip('/')}/v/{ids[0].group(1)}/{ids[1].group(1)}.jpg"
+
+
+def _square_image(base: str | None, rot: Rotation | None) -> str | None:
+    """ステージ1枚を正方形に切り抜いた画像の URL (サーモンラン用)。
+    横長の画像をそのまま渡すと、Discord が小さく縮めてから正方形に切り抜くのでボケる。"""
+    if not base or not rot or not rot.stages:
+        return None
+    m = _STAGE_ID.search(rot.stages[0].image or "")
+    return f"{base.rstrip('/')}/s/{m.group(1)}.jpg" if m else None
 
 
 def _build(mode: str | None, rot: Rotation | None, since: int | None, kind: str | None = None) -> tuple[dict, str]:

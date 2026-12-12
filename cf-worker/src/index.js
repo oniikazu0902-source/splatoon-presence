@@ -1,9 +1,14 @@
 // Discord Rich Presence 用: splatoon3.ink のステージ画像2枚を上下に並べた正方形画像を返す
 //   GET /v/<ステージA>/<ステージB>.jpg
 //   <ステージ> は assets.splatoon3.ink の stage_img/icon/low_resolution/ のファイル名 (拡張子なし)
-import { PhotonImage, resize, SamplingFilter } from "@cf-wasm/photon";
+// サーモンランなど1枚のとき: 高解像度の画像の真ん中を正方形に切り抜いて返す
+//   GET /s/<ステージ>.jpg
+//   (横長のまま渡すと、Discord が小さく縮めてから正方形に切り抜くのでボケる)
+import { PhotonImage, crop, resize, SamplingFilter } from "@cf-wasm/photon";
 
 const SRC = "https://assets.splatoon3.ink/splatnet/v3/stage_img/icon/low_resolution/";
+const SRC_HI = "https://assets.splatoon3.ink/splatnet/v3/stage_img/icon/high_resolution/";
+const SQ = 512; // 1枚のときの正方形の大きさ
 const ID = /^[0-9a-f]{64}_\d+$/; // splatoon3.ink の画像以外は取りに行かない (オープンプロキシにしない)
 const W = 400, H = 200; // 1枚の大きさ (元画像も 400x200)
 const GAP = 3; // 境目の線の太さ(px)
@@ -41,11 +46,31 @@ async function compose(a, b) {
   return jpg;
 }
 
+async function square(id) {
+  const r = await fetch(SRC_HI + id + ".png", { cf: { cacheTtl: 86400 * 30, cacheEverything: true } });
+  if (!r.ok) throw new Error("stage " + r.status);
+  const img = PhotonImage.new_from_byteslice(new Uint8Array(await r.arrayBuffer()));
+  const w = img.get_width(), h = img.get_height(), s = Math.min(w, h);
+  const x = Math.floor((w - s) / 2), y = Math.floor((h - s) / 2);
+  const sq = crop(img, x, y, x + s, y + s);
+  img.free();
+  let out = sq;
+  if (s !== SQ) {
+    out = resize(sq, SQ, SQ, SamplingFilter.Lanczos3);
+    sq.free();
+  }
+  const jpg = out.get_bytes_jpeg(90);
+  out.free();
+  return jpg;
+}
+
 export default {
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
     const m = url.pathname.match(/^\/v\/([^/]+)\/([^/]+)\.jpg$/);
-    if (req.method !== "GET" || !m || !ID.test(m[1]) || !ID.test(m[2])) {
+    const one = url.pathname.match(/^\/s\/([^/]+)\.jpg$/);
+    const ok = m ? ID.test(m[1]) && ID.test(m[2]) : one ? ID.test(one[1]) : false;
+    if (req.method !== "GET" || !ok) {
       return new Response("not found", { status: 404 });
     }
     const cache = caches.default;
@@ -53,7 +78,7 @@ export default {
     if (hit) return hit;
     let body;
     try {
-      body = await compose(m[1], m[2]);
+      body = m ? await compose(m[1], m[2]) : await square(one[1]);
     } catch (e) {
       return new Response("upstream error", { status: 502 });
     }
