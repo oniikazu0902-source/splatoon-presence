@@ -20,6 +20,7 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from aiohttp import web
+import pypresence.baseclient as _pypresence_baseclient
 from pypresence import AioPresence
 
 from presence import TIMERS, build, recruit_max, title_line
@@ -76,6 +77,79 @@ def lan_ip() -> str:
         s.close()
 
 
+PIPE_DIR = "\\\\.\\pipe\\"  # = \\.\pipe\
+
+
+def pipe_errors() -> dict[str, int]:
+    """Discord の IPC パイプごとの、開いたときの Windows のエラー番号 (0 = 開けた)。調査用。"""
+    import ctypes
+    import os
+
+    k = ctypes.windll.kernel32
+    k.CreateFileW.restype = ctypes.c_void_p
+    out: dict[str, int] = {}
+    try:
+        names = [e.name for e in os.scandir(PIPE_DIR) if e.name.startswith("discord-ipc-")]
+    except OSError as e:
+        return {"scandir": e.winerror or -1}
+    for name in names:
+        h = k.CreateFileW(PIPE_DIR + name, 0xC0000000, 0, None, 3, 0, None)
+        if h not in (None, ctypes.c_void_p(-1).value):
+            k.CloseHandle(ctypes.c_void_p(h))
+            out[name] = 0
+        else:
+            out[name] = k.GetLastError()
+    return out
+
+
+def _find_ipc_path(pipe: int | None = None) -> str | None:
+    """pypresence の代わりに Discord の IPC パイプを探す。
+    pypresence は Python の open() でパイプを試すが、Windows ではそれが失敗して
+    「Discord が見つからない」になることがある (2026-12-12 確認)。"""
+    if sys.platform != "win32":
+        return _orig_get_ipc_path(pipe)
+    errs = pipe_errors()
+    names = sorted(errs) if pipe is None else [f"discord-ipc-{pipe}"]
+    for name in names:
+        if errs.get(name) == 0:
+            return PIPE_DIR + name
+    return None
+
+
+_orig_get_ipc_path = _pypresence_baseclient.get_ipc_path
+_pypresence_baseclient.get_ipc_path = _find_ipc_path
+
+
+def discord_pipe_denied() -> bool:
+    """Discord の IPC パイプはあるのに、アクセスが拒否される (= Discord が管理者で動いている) か。"""
+    if sys.platform != "win32":
+        return False
+    import ctypes
+    import os
+
+    k = ctypes.windll.kernel32
+    k.CreateFileW.restype = ctypes.c_void_p
+    try:
+        names = [e.name for e in os.scandir(PIPE_DIR) if e.name.startswith("discord-ipc-")]
+    except OSError:
+        return False
+    denied = False
+    for name in names:
+        h = k.CreateFileW(PIPE_DIR + name,0xC0000000, 0, None, 3, 0, None)
+        if h not in (None, ctypes.c_void_p(-1).value):
+            k.CloseHandle(ctypes.c_void_p(h))
+            return False  # 開けるパイプがある
+        denied = denied or k.GetLastError() == 5  # ERROR_ACCESS_DENIED
+    return denied
+
+
+def _quiet_reset(loop: asyncio.AbstractEventLoop, ctx: dict) -> None:
+    """スマホのブラウザが接続を切ったときの ConnectionResetError はログに出さない。"""
+    if isinstance(ctx.get("exception"), ConnectionResetError):
+        return
+    loop.default_exception_handler(ctx)
+
+
 class Presence:
     def __init__(self, cfg: dict) -> None:
         self.cfg = cfg
@@ -85,6 +159,7 @@ class Presence:
         self.rpc: AioPresence | None = None
         self.rpc_ok = False
         self.need_admin = False  # Discord が管理者で動いていて接続できない
+        self.last_err = ""
         self.last: dict | None = None
         self.next_fetch = 0.0
         self.timer = "auto"
@@ -179,7 +254,13 @@ class Presence:
                 # Discord が管理者として動いている → こちらも管理者でないと接続できない
                 self.need_admin = True
                 return
-            except Exception:  # noqa: BLE001  Discord 未起動
+            except Exception as e:  # noqa: BLE001  Discord 未起動
+                # pypresence は「管理者の Discord に断られた」も DiscordNotFound にしてしまうので自分で確かめる
+                if discord_pipe_denied():
+                    self.need_admin = True
+                elif repr(e) != self.last_err:  # 同じエラーは1回だけ記録する
+                    self.last_err = repr(e)
+                    log.warning("Discord に接続できません: %r (パイプ: %s)", e, pipe_errors())
                 return
         if kw == self.last:
             return
@@ -341,6 +422,7 @@ def qr_url(cfg: dict) -> str:
 
 
 async def serve(cfg: dict, started: threading.Event, ok: list, wait_port: bool = False) -> None:
+    asyncio.get_running_loop().set_exception_handler(_quiet_reset)
     p = Presence(cfg)
     runner = web.AppRunner(make_app(p))
     await runner.setup()
