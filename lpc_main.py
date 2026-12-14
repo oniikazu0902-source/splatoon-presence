@@ -8,6 +8,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import secrets
 import shutil
 import socket
@@ -23,6 +24,10 @@ from aiohttp import web
 import pypresence.baseclient as _pypresence_baseclient
 from pypresence import AioPresence
 
+try:  # 追加機能 (history.py)。ファイルが無ければ使わない
+    import history
+except ImportError:
+    history = None
 from presence import TIMERS, build, recruit_max, title_line
 from schedule import MODES, Rotation, Schedules
 
@@ -165,6 +170,7 @@ class Presence:
         self.timer = "auto"
         self.recruit: int | None = None  # 募集中なら今の人数
         self.idle_mode = "salmon"  # 待機中に表示するモード
+        self.history = history.History(ROOT, FROZEN) if history else None  # 追加機能
         try:
             s = json.loads(STATE_FILE.read_text(encoding="utf-8"))
             if s.get("mode") in MODES:
@@ -364,7 +370,10 @@ def make_app(p: Presence) -> web.Application:
 
     async def index(req: web.Request) -> web.Response:
         check(req)
-        body = PAGE_FILE.read_text(encoding="utf-8").replace("__KEY__", json.dumps(key))
+        body = PAGE_FILE.read_text(encoding="utf-8")
+        if p.history:
+            body = body.replace("<!--HISTORY-->", p.history.page_part())
+        body = body.replace("__KEY__", json.dumps(key))
         return web.Response(text=body, content_type="text/html", headers={"Cache-Control": "no-store"})
 
     async def qr(req: web.Request) -> web.Response:
@@ -408,6 +417,8 @@ def make_app(p: Presence) -> web.Application:
         return web.json_response(state_json(p), headers={"Cache-Control": "no-store"})
 
     app = web.Application()
+    if p.history:
+        app.add_routes(p.history.routes(check, open_folder))
     app.add_routes([
         web.get("/", index),
         web.get("/qr", qr),
@@ -415,6 +426,15 @@ def make_app(p: Presence) -> web.Application:
         web.post("/api/{action}", api_post),
     ])
     return app
+
+
+def open_folder(path: Path) -> None:
+    if sys.platform == "win32":
+        subprocess.Popen(["explorer.exe", str(path)])
+
+
+def panel_url(cfg: dict) -> str:
+    return f"http://127.0.0.1:{cfg['port']}/?k={cfg['key']}"
 
 
 def qr_url(cfg: dict) -> str:
@@ -448,11 +468,15 @@ async def serve(cfg: dict, started: threading.Event, ok: list, wait_port: bool =
         log.info("スマホ用URL %s", line)
     ok.append(p)
     started.set()
+    if p.history:
+        asyncio.create_task(p.history.loop())
     await p.loop()
 
 
 def main() -> None:
-    import os
+    if history and history.is_child():  # 追加機能の子プロセス
+        history.child_main()
+        return
 
     import tray
 
@@ -463,7 +487,7 @@ def main() -> None:
     started.wait(60)
     if not ok or not ok[0]:
         if not relaunched:
-            webbrowser.open(qr_url(cfg))  # すでに起動中なら QR コードのページだけ開く
+            tray.open_window(panel_url(cfg))  # すでに起動中なら操作画面だけ開く
         return
     p: Presence = ok[0]
 
@@ -491,8 +515,18 @@ def main() -> None:
             tray.set_autostart(True)
         except OSError:
             log.exception("自動起動の登録に失敗")
-        webbrowser.open(qr_url(cfg))
-    tray.run(qr_url(cfg), lambda: os._exit(0))
+        tray.open_url(qr_url(cfg))
+    try:
+        tray.ensure_shortcut()
+    except Exception:  # noqa: BLE001
+        log.exception("スタートメニューのショートカットを作れませんでした")
+
+    def quit_app() -> None:
+        if p.history and not p.history.before_quit(tray.ask_yes_no):
+            return
+        os._exit(0)
+
+    tray.run(panel_url(cfg), qr_url(cfg), quit_app)
 
 
 if __name__ == "__main__":

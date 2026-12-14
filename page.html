@@ -86,10 +86,17 @@ h2{font-size:13px;font-weight:600;color:var(--sub);margin:22px 4px 10px;letter-s
   background:#000c;color:#fff;padding:9px 16px;border-radius:999px;font-size:13px;opacity:0;transition:.2s;pointer-events:none}
 .toast.show{opacity:1;transform:translateX(-50%)}
 .busy{opacity:.6}
+
+/* PC の広い画面 */
+@media (min-width:980px){
+  main{max-width:560px}
+  .bar .in{max-width:1080px}
+}
 </style>
 </head>
 <body>
 <main>
+  <div class="col">
   <section class="now" id="now">
     <div class="row"><span class="dot" id="dot"></span><span id="conn">読み込み中…</span></div>
     <h1 id="title">—</h1>
@@ -121,6 +128,8 @@ h2{font-size:13px;font-weight:600;color:var(--sub);margin:22px 4px 10px;letter-s
     <button class="reset" id="reset">リセット</button>
   </div>
   <p class="hint" id="adjHint">経過時間の調整は、モードを選んでいる間だけできます。</p>
+  </div>
+
 </main>
 
 <div class="bar"><div class="in"><button class="stop" id="stop">待機中にする</button></div></div>
@@ -241,10 +250,11 @@ document.querySelectorAll(".steps button").forEach(b =>
   b.onclick = () => send("/api/since", {delta: +b.dataset.d}, "経過時間を " + (b.dataset.d > 0 ? "+" : "") + b.dataset.d + "分"));
 $("reset").onclick = () => send("/api/since", {min: 0}, "0:00 から数え直します");
 $("stop").onclick = () => send("/api/mode", {mode: ""}, "待機中にしました");
-document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
+document.addEventListener("visibilitychange", () => { if (!document.hidden) { refresh(); if (window.refreshHist) refreshHist(); } });
 setInterval(tick, 1000);
 setInterval(refresh, 20000);
 refresh();
 </script>
+<!--HISTORY-->
 </body>
 </html>
